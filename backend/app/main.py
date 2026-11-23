@@ -1,12 +1,13 @@
 from time import perf_counter
 from typing import Annotated, Literal
 import sqlite3
+import logging
 from uuid import UUID, uuid4
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, constr
+from pydantic import BaseModel, Field, constr
 from starlette.concurrency import run_in_threadpool
 
 from .chat_graph import chat_graph
@@ -14,12 +15,15 @@ from .llm import ModelConfigError, ModelResponseError
 from .sessions import MAX_HISTORY_MESSAGES, create_session, sessions
 from .execution import ExecutionPage, ExecutionSummary, build_execution_summary
 from .execution_store import execution_store
+from .review_report import router as review_router
 
 class UTF8JSONResponse(JSONResponse):
     media_type = "application/json; charset=utf-8"
 
 
 app = FastAPI(title="My Git Flow API")
+app.include_router(review_router)
+logger = logging.getLogger(__name__)
 
 
 class ModelInfo(BaseModel):
@@ -43,6 +47,9 @@ class ChatRequest(BaseModel):
 class ChatResponse(BaseModel):
     reply: str
     execution: ExecutionSummary
+    # 回答成功与记录保存成功分别表达，不让辅助存储故障丢掉已生成的回答。
+    execution_saved: bool = False
+    warnings: list[str] = Field(default_factory=list)
 
 
 class SessionResponse(BaseModel):
@@ -98,8 +105,14 @@ async def chat(request: ChatRequest) -> ChatResponse:
     try:
         # SQLite 是同步接口，放到线程池，避免磁盘操作阻塞异步事件循环。
         await run_in_threadpool(execution_store.save, response.execution)
-    except (sqlite3.Error, OSError):
-        raise HTTPException(status_code=503, detail="Execution storage unavailable.") from None
+    except (sqlite3.Error, OSError) as exc:
+        # 只记录请求 ID 和异常类型，不打印用户消息、Token 或数据库内容。
+        # 不重新执行 Agent：重复模型请求可能增加费用，未来写工具还可能产生重复副作用。
+        logger.warning("Execution persistence failed trace_id=%s error_type=%s", trace_id, type(exc).__name__)
+        response.warnings.append("回答已生成，但执行记录保存失败；请保留本次响应，历史列表中可能查不到它。")
+    else:
+        # 只有数据库保存调用成功返回后，才向调用方确认保存成功。
+        response.execution_saved = True
     return response
 
 
